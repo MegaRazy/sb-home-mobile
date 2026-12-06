@@ -14,6 +14,7 @@ import { power_user } from '../../../power-user.js';
 const EXT_NAME = 'sb-home-mobile';
 const PAGE_SIZE = 20;
 const PIN_KEY = 'pinnedChats';
+const ORG_KEY = 'personaOrg'; // { folders: {name: {desc, order}}, map: {avatarId: [folder,...]}, tags: [{id,name,color}], tagMap: {avatarId: [tagId,...]}, folderOrder: [name,...] }
 
 // ---------- state ----------
 let ctx = null;
@@ -264,6 +265,96 @@ async function refresh() {
     }
 }
 
+// ---------- persona org (folders + tags, migrated from PersonaTools) ----------
+function org() {
+    const s = settings();
+    if (!s[ORG_KEY]) {
+        // one-time migration from PersonaTools extension settings if present
+        const pt = extension_settings['PersonaTools'] || {};
+        const folders = {};
+        const folderOrder = Array.isArray(pt.folderOrder) && pt.folderOrder.length ? pt.folderOrder : [];
+        const seen = new Set(folderOrder);
+        for (const [id, arr] of Object.entries(pt.personaGroups || {})) {
+            for (const f of arr || []) if (!seen.has(f)) { folderOrder.push(f); seen.add(f); }
+        }
+        for (const f of folderOrder) folders[f] = { desc: pt.folderDescriptions?.[f] || '' };
+        s[ORG_KEY] = {
+            folders,
+            folderOrder,
+            map: { ...(pt.personaGroups || {}) },          // avatarId -> [folderName,...]
+            tags: (pt.persona_tags || []).map(t => ({ id: t.id, name: t.name, color: t.color || '#888888' })),
+            tagMap: { ...(pt.persona_tag_map || {}) },      // avatarId -> [tagId,...]
+        };
+        saveSettingsDebounced();
+    }
+    const o = s[ORG_KEY];
+    o.folders ??= {}; o.folderOrder ??= []; o.map ??= {}; o.tags ??= []; o.tagMap ??= {};
+    return o;
+}
+function saveOrg() { saveSettingsDebounced(); }
+
+function personaAvatarUrl(id) {
+    // /User Avatars/<id> is the same URL the native SB persona picker uses (sillybunny-tabs.js)
+    return `/User Avatars/${encodeURIComponent(id)}`;
+}
+function tagById(o, id) { return o.tags.find(t => t.id === id); }
+function foldersOf(o, id) { return o.map[id] || []; }
+function tagsOf(o, id) { return (o.tagMap[id] || []).map(tid => tagById(o, tid)).filter(Boolean); }
+function contrastOn(hex) {
+    const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+    if (!m) return '#fff';
+    const r = parseInt(m[1].slice(0, 2), 16), g = parseInt(m[1].slice(2, 4), 16), b = parseInt(m[1].slice(4, 6), 16);
+    return (0.299 * r + 0.587 * g + 0.114 * b) > 150 ? '#111' : '#fff';
+}
+function newId(prefix) { return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`; }
+
+function addFolder(o, name) {
+    name = String(name || '').trim();
+    if (!name) return null;
+    if (!o.folders[name]) { o.folders[name] = { desc: '' }; if (!o.folderOrder.includes(name)) o.folderOrder.push(name); }
+    saveOrg();
+    return name;
+}
+function removeFolder(o, name) {
+    delete o.folders[name];
+    o.folderOrder = o.folderOrder.filter(f => f !== name);
+    for (const id of Object.keys(o.map)) { o.map[id] = (o.map[id] || []).filter(f => f !== name); if (!o.map[id].length) delete o.map[id]; }
+    saveOrg();
+}
+function assignFolder(o, avatarId, folderName) {
+    const arr = o.map[avatarId] || (o.map[avatarId] = []);
+    if (!arr.includes(folderName)) { arr.push(folderName); saveOrg(); }
+}
+function unassignFolder(o, avatarId, folderName) {
+    const arr = o.map[avatarId];
+    if (arr) { o.map[avatarId] = arr.filter(f => f !== folderName); if (!o.map[avatarId].length) delete o.map[avatarId]; saveOrg(); }
+}
+function addTag(o, name, color) {
+    name = String(name || '').trim();
+    if (!name) return null;
+    const tag = { id: newId('tag'), name, color: color || randomColor() };
+    o.tags.push(tag);
+    saveOrg();
+    return tag;
+}
+function removeTag(o, tagId) {
+    o.tags = o.tags.filter(t => t.id !== tagId);
+    for (const id of Object.keys(o.tagMap)) { o.tagMap[id] = (o.tagMap[id] || []).filter(t => t !== tagId); if (!o.tagMap[id].length) delete o.tagMap[id]; }
+    saveOrg();
+}
+function assignTag(o, avatarId, tagId) {
+    const arr = o.tagMap[avatarId] || (o.tagMap[avatarId] = []);
+    if (!arr.includes(tagId)) { arr.push(tagId); saveOrg(); }
+}
+function unassignTag(o, avatarId, tagId) {
+    const arr = o.tagMap[avatarId];
+    if (arr) { o.tagMap[avatarId] = arr.filter(t => t !== tagId); if (!o.tagMap[avatarId].length) delete o.tagMap[avatarId]; saveOrg(); }
+}
+function randomColor() {
+    const palette = ['#e74c3c','#e67e22','#f1c40f','#2ecc71','#1abc9c','#3498db','#9b59b6','#e84393','#ff6b81','#54a0ff','#5f27cd','#00d2d3','#ff9f43','#10ac84','#ee5253'];
+    return palette[Math.floor(Math.random() * palette.length)];
+}
+
 // ---------- persona ----------
 function currentPersonaName() {
     const id = user_avatar;
@@ -274,8 +365,234 @@ function updatePersonaBtn() {
     if (!personaBtn) return;
     const id = user_avatar;
     const img = personaBtn.querySelector('img');
-    if (img) img.src = id ? getThumbnailUrl('avatar', id) : system_avatar;
+    if (img) img.src = id ? personaAvatarUrl(id) : system_avatar;
     personaBtn.querySelector('.sbhm-persona-name').textContent = currentPersonaName();
+}
+
+// FAB state
+let fab = null;
+function updateFab() {
+    if (!fab) return;
+    const id = user_avatar;
+    const img = fab.querySelector('img');
+    if (img) img.src = id ? personaAvatarUrl(id) : system_avatar;
+    fab.title = 'Persona: ' + currentPersonaName();
+}
+function ensureFab() {
+    if (fab && fab.isConnected) return;
+    fab = document.createElement('button');
+    fab.type = 'button';
+    fab.id = 'sbhm-fab';
+    fab.setAttribute('aria-label', 'Trocar persona');
+    const img = document.createElement('img');
+    img.alt = '';
+    fab.appendChild(img);
+    fab.addEventListener('click', openPersonaSheet);
+    document.body.appendChild(fab);
+    updateFab();
+}
+
+// ---------- persona sheet v2 (folders + tags, mobile-first) ----------
+let sheetState = { folder: null, query: '', activeTags: new Set() };
+let sheetPanel = null;
+let listBox = null;
+
+function el(tag, cls, text) {
+    const n = document.createElement(tag);
+    if (cls) n.className = cls;
+    if (text !== undefined) n.textContent = text;
+    return n;
+}
+
+function inlinePrompt(placeholder, onSubmit) {
+    const row = el('div', 'sbhm-inline-prompt');
+    const input = el('input', 'sbhm-inline-input');
+    input.type = 'text';
+    input.placeholder = placeholder;
+    input.setAttribute('aria-label', placeholder);
+    const ok = el('button', 'sbhm-mini-btn', 'OK');
+    ok.type = 'button';
+    const cancel = el('button', 'sbhm-mini-btn ghost', '✕');
+    cancel.type = 'button';
+    const done = () => { const v = input.value.trim(); row.remove(); if (v) onSubmit(v); };
+    ok.addEventListener('click', done);
+    cancel.addEventListener('click', () => row.remove());
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') done(); e.stopPropagation(); });
+    row.append(input, ok, cancel);
+    sheetPanel.prepend(row);
+    input.focus();
+}
+
+function filteredPersonaIds() {
+    const o = org();
+    const personas = power_user?.personas || {};
+    let ids = Object.keys(personas).filter(id => id === user_avatar || (personas[id] && personas[id] !== '[Unnamed Persona]'));
+    if (sheetState.folder) ids = ids.filter(id => (o.map[id] || []).includes(sheetState.folder));
+    if (sheetState.activeTags.size) ids = ids.filter(id => [...sheetState.activeTags].every(t => (o.tagMap[id] || []).includes(t)));
+    if (sheetState.query) {
+        ids = ids.filter(id => {
+            const hay = `${personas[id]} ${power_user?.persona_descriptions?.[id]?.title || ''} ${power_user?.persona_descriptions?.[id]?.description || ''} ${foldersOf(o, id).join(' ')} ${tagsOf(o, id).map(t => t.name).join(' ')}`.toLowerCase();
+            return hay.includes(sheetState.query);
+        });
+    }
+    return ids;
+}
+
+function renderList() {
+    if (!listBox) return;
+    const o = org();
+    const personas = power_user?.personas || {};
+    const ids = filteredPersonaIds();
+    listBox.replaceChildren();
+    if (!ids.length) {
+        listBox.appendChild(el('div', 'sbhm-sheet-empty', (sheetState.query || sheetState.folder || sheetState.activeTags.size) ? 'Nada encontrado.' : 'Nenhuma persona criada.'));
+        return;
+    }
+    for (const id of ids) listBox.appendChild(makePersonaItem(o, personas, id));
+}
+
+function makePersonaItem(o, personas, id) {
+    const item = el('div', 'sbhm-sheet-item' + (id === user_avatar ? ' sbhm-active' : ''));
+    const btn = el('button', 'sbhm-sheet-main');
+    btn.type = 'button';
+    const img = document.createElement('img');
+    img.src = personaAvatarUrl(id);
+    img.alt = '';
+    img.loading = 'lazy';
+    img.addEventListener('error', () => { img.src = system_avatar; }, { once: true });
+    const txt = el('div', 'sbhm-sheet-txt');
+    txt.appendChild(el('span', 'sbhm-sheet-name', personas[id] || id));
+    const desc = power_user?.persona_descriptions?.[id]?.title || power_user?.persona_descriptions?.[id]?.description || '';
+    if (desc) txt.appendChild(el('small', '', String(desc).slice(0, 60)));
+    const chips = el('div', 'sbhm-item-chips');
+    for (const t of tagsOf(o, id)) {
+        const c = el('span', 'sbhm-tag-chip sm', t.name);
+        c.style.background = t.color;
+        c.style.color = contrastOn(t.color);
+        chips.appendChild(c);
+    }
+    for (const f of foldersOf(o, id)) chips.appendChild(el('span', 'sbhm-folder-chip', '📁 ' + f));
+    if (chips.childNodes.length) txt.appendChild(chips);
+    btn.append(img, txt);
+    btn.addEventListener('click', async () => {
+        try { await setUserAvatar(id); } catch (e) { console.error('[sbhm] persona', e); }
+        updatePersonaBtn(); updateFab();
+        closePersonaSheet();
+    });
+
+    const more = el('button', 'sbhm-more', '⋯');
+    more.type = 'button';
+    more.title = 'Organizar persona';
+    more.setAttribute('aria-label', 'Organizar persona');
+    more.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const existing = item.querySelector('.sbhm-item-menu');
+        if (existing) { existing.remove(); return; }
+        item.appendChild(buildItemMenu(o, id));
+    });
+
+    item.append(btn, more);
+    return item;
+}
+
+function buildItemMenu(o, id) {
+    const menu = el('div', 'sbhm-item-menu');
+    const add = (label, fn) => {
+        const b = el('button', 'sbhm-menu-btn', label);
+        b.type = 'button';
+        b.addEventListener('click', (e) => { e.stopPropagation(); menu.remove(); fn(); });
+        menu.appendChild(b);
+    };
+    const curFolders = foldersOf(o, id);
+    if (o.folderOrder.length) {
+        menu.appendChild(el('div', 'sbhm-menu-label', 'Pastas'));
+        for (const f of o.folderOrder) {
+            if (curFolders.includes(f)) add('✕ Sair de "' + f + '"', () => { unassignFolder(o, id, f); renderSheetContent(); });
+            else add('→ Mover para "' + f + '"', () => { assignFolder(o, id, f); renderSheetContent(); });
+        }
+    }
+    add('+ Nova pasta…', () => inlinePrompt('Nome da nova pasta:', (n) => { addFolder(o, n); assignFolder(o, id, n); renderSheetContent(); }));
+    const curTags = o.tagMap[id] || [];
+    if (o.tags.length) {
+        menu.appendChild(el('div', 'sbhm-menu-label', 'Tags'));
+        for (const t of o.tags) {
+            if (curTags.includes(t.id)) add('✕ Remover tag "' + t.name + '"', () => { unassignTag(o, id, t.id); renderSheetContent(); });
+            else add('🏷 ' + t.name, () => { assignTag(o, id, t.id); renderSheetContent(); });
+        }
+    }
+    add('+ Nova tag…', () => inlinePrompt('Nome da nova tag:', (n) => { const t = addTag(o, n); if (t) assignTag(o, id, t.id); renderSheetContent(); }));
+    return menu;
+}
+
+function renderSheetContent() {
+    if (!sheetPanel) return;
+    const o = org();
+    const personas = power_user?.personas || {};
+    sheetPanel.replaceChildren();
+
+    const head = el('div', 'sbhm-sheet-head');
+    if (sheetState.folder) {
+        const back = el('button', 'sbhm-sheet-back', '‹');
+        back.type = 'button';
+        back.title = 'Voltar';
+        back.setAttribute('aria-label', 'Voltar');
+        back.addEventListener('click', () => { sheetState.folder = null; renderSheetContent(); });
+        head.appendChild(back);
+    }
+    head.appendChild(el('div', 'sbhm-sheet-title', sheetState.folder ? sheetState.folder : 'Suas personas'));
+    const actions = el('div', 'sbhm-sheet-actions');
+    const nf = el('button', 'sbhm-mini-btn', '+ Pasta'); nf.type = 'button';
+    nf.addEventListener('click', () => inlinePrompt('Nome da nova pasta:', (n) => { addFolder(o, n); renderSheetContent(); }));
+    const nt = el('button', 'sbhm-mini-btn', '+ Tag'); nt.type = 'button';
+    nt.addEventListener('click', () => inlinePrompt('Nome da nova tag:', (n) => { addTag(o, n); renderSheetContent(); }));
+    actions.append(nf, nt);
+    head.appendChild(actions);
+    sheetPanel.appendChild(head);
+
+    const search = el('input', 'sbhm-sheet-search');
+    search.type = 'search';
+    search.placeholder = 'Buscar persona…';
+    search.setAttribute('aria-label', 'Buscar persona');
+    search.value = sheetState.query;
+    search.addEventListener('input', () => { sheetState.query = search.value.trim().toLowerCase(); renderList(); });
+    sheetPanel.appendChild(search);
+
+    if (o.tags.length) {
+        const bar = el('div', 'sbhm-tag-bar');
+        for (const t of o.tags) {
+            const on = sheetState.activeTags.has(t.id);
+            const chip = el('button', 'sbhm-tag-chip' + (on ? ' on' : ''), t.name);
+            chip.type = 'button';
+            if (on) { chip.style.background = t.color; chip.style.color = contrastOn(t.color); }
+            chip.style.borderColor = t.color;
+            chip.addEventListener('click', () => {
+                if (sheetState.activeTags.has(t.id)) sheetState.activeTags.delete(t.id); else sheetState.activeTags.add(t.id);
+                renderSheetContent();
+            });
+            bar.appendChild(chip);
+        }
+        sheetPanel.appendChild(bar);
+    }
+
+    if (!sheetState.folder && o.folderOrder.length) {
+        const sec = el('div', 'sbhm-folders');
+        for (const fname of o.folderOrder) {
+            const count = Object.keys(o.map).filter(id => (o.map[id] || []).includes(fname) && personas[id]).length;
+            const row = el('button', 'sbhm-folder-row');
+            row.type = 'button';
+            const mid = el('span', 'sbhm-folder-mid');
+            mid.appendChild(el('span', 'sbhm-folder-name', fname));
+            if (o.folders[fname]?.desc) mid.appendChild(el('small', 'sbhm-folder-desc', o.folders[fname].desc));
+            row.append(el('span', 'sbhm-folder-left', '📁'), mid, el('span', 'sbhm-folder-count', String(count)));
+            row.addEventListener('click', () => { sheetState.folder = fname; renderSheetContent(); });
+            sec.appendChild(row);
+        }
+        sheetPanel.appendChild(sec);
+    }
+
+    listBox = el('div', 'sbhm-sheet-list');
+    sheetPanel.appendChild(listBox);
+    renderList();
 }
 
 function buildPersonaSheet() {
@@ -286,49 +603,25 @@ function buildPersonaSheet() {
     panel.className = 'sbhm-sheet';
     panel.setAttribute('role', 'dialog');
     panel.setAttribute('aria-label', 'Escolher persona');
-    const title = document.createElement('div');
-    title.className = 'sbhm-sheet-title';
-    title.textContent = 'Sua persona';
-    const list = document.createElement('div');
-    list.className = 'sbhm-sheet-list';
-    const personas = power_user?.personas || {};
-    const ids = Object.keys(personas);
-    if (!ids.length) {
-        const d = document.createElement('div');
-        d.className = 'sbhm-sheet-empty';
-        d.textContent = 'Nenhuma persona criada.';
-        list.appendChild(d);
-    }
-    for (const id of ids) {
-        const item = document.createElement('button');
-        item.type = 'button';
-        item.className = 'sbhm-sheet-item' + (id === user_avatar ? ' sbhm-active' : '');
-        const img = document.createElement('img');
-        img.src = getThumbnailUrl('avatar', id);
-        img.alt = '';
-        const name = document.createElement('span');
-        name.textContent = personas[id];
-        const desc = power_user?.persona_descriptions?.[id]?.title || power_user?.persona_descriptions?.[id]?.description || '';
-        const sub = document.createElement('small');
-        sub.textContent = String(desc).slice(0, 60);
-        const txt = document.createElement('div');
-        txt.append(name, sub);
-        item.append(img, txt);
-        item.addEventListener('click', async () => {
-            try { await setUserAvatar(id); } catch (e) { console.error('[sbhm] persona', e); }
-            closePersonaSheet();
-        });
-        list.appendChild(item);
-    }
-    panel.append(title, list);
     sheet.appendChild(panel);
     sheet.addEventListener('click', (e) => { if (e.target === sheet) closePersonaSheet(); });
+    document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && personaSheet && !personaSheet.hidden) closePersonaSheet(); });
+    document.addEventListener('click', (e) => {
+        if (!e.target.closest('.sbhm-item-menu') && !e.target.closest('.sbhm-more')) {
+            document.querySelectorAll('.sbhm-item-menu').forEach(m => m.remove());
+        }
+    });
+    sheetPanel = panel;
     return sheet;
 }
 
 function openPersonaSheet() {
-    if (!personaSheet) { personaSheet = buildPersonaSheet(); document.body.appendChild(personaSheet); }
-    else { personaSheet.replaceChildren(); const p = buildPersonaSheet(); personaSheet.replaceWith(p); personaSheet = p; }
+    org(); // garante migração única do PersonaTools
+    if (!personaSheet || !personaSheet.isConnected) {
+        personaSheet = buildPersonaSheet();
+        document.body.appendChild(personaSheet);
+    }
+    renderSheetContent();
     personaSheet.hidden = false;
     document.body.classList.add('sbhm-sheet-open');
 }
@@ -448,7 +741,9 @@ export function sbhmActivate() {
     eventSource.on(event_types.GROUP_CHAT_DELETED, () => { if (document.body.classList.contains('sbhm-active')) refresh(); });
     eventSource.on(event_types.MESSAGE_SENT, debounceRefresh);
     eventSource.on(event_types.MESSAGE_RECEIVED, debounceRefresh);
-    eventSource.on(event_types.PERSONA_CHANGED, () => { updatePersonaBtn(); });
+    eventSource.on(event_types.PERSONA_CHANGED, () => { updatePersonaBtn(); updateFab(); });
+
+    ensureFab();
 
     // watch #chat for welcome panel appearing/disappearing
     const chatEl = document.getElementById('chat');
