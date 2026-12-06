@@ -1,14 +1,14 @@
 {
-    "display_name": "SB Home Mobile",
-    "author": "MegaRazy",
-    "version": "0.1.0",
-    "description": "Home mobile-first para SillyBunny: lista de chats infinita (pinned primeiro, depois última mensagem), seletor rápido de persona e filtros. Substitui a welcome panel no celular.",
-    "requires": [],
-    "optional": [],
-    "js": "index.js",
-    "css": "style.css",
-    "loading_order": 9000,
-    "hooks": {
-        "activate": "sbhmActivate"
-    }
+  "display_name": "SB Home Mobile",
+  "author": "MegaRazy",
+  "version": "3.0.0",
+  "description": "Home mobile-first para SillyBunny: lista de chats infinita, seletor de persona com pastas/tags/editor (mobile-first, bottom sheet). Sem FAB.",
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "loading_order": 9000,
+  "hooks": {
+    "activate": "sbhmActivate"
+  }
 }

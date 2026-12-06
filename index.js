@@ -369,28 +369,6 @@ function updatePersonaBtn() {
     personaBtn.querySelector('.sbhm-persona-name').textContent = currentPersonaName();
 }
 
-// FAB state
-let fab = null;
-function updateFab() {
-    if (!fab) return;
-    const id = user_avatar;
-    const img = fab.querySelector('img');
-    if (img) img.src = id ? personaAvatarUrl(id) : system_avatar;
-    fab.title = 'Persona: ' + currentPersonaName();
-}
-function ensureFab() {
-    if (fab && fab.isConnected) return;
-    fab = document.createElement('button');
-    fab.type = 'button';
-    fab.id = 'sbhm-fab';
-    fab.setAttribute('aria-label', 'Trocar persona');
-    const img = document.createElement('img');
-    img.alt = '';
-    fab.appendChild(img);
-    fab.addEventListener('click', openPersonaSheet);
-    document.body.appendChild(fab);
-    updateFab();
-}
 
 // ---------- persona sheet v2 (folders + tags, mobile-first) ----------
 let sheetState = { folder: null, query: '', activeTags: new Set() };
@@ -423,11 +401,23 @@ function inlinePrompt(placeholder, onSubmit) {
     input.focus();
 }
 
+function personaSortKey(o, personas, id) {
+    const name = (personas[id] || '').trim();
+    if (name && name !== '[Unnamed Persona]') return name.toLocaleLowerCase();
+    const desc = power_user?.persona_descriptions?.[id];
+    return String(desc?.title || desc?.description || id).toLocaleLowerCase();
+}
+
 function filteredPersonaIds() {
     const o = org();
     const personas = power_user?.personas || {};
     let ids = Object.keys(personas).filter(id => id === user_avatar || (personas[id] && personas[id] !== '[Unnamed Persona]'));
-    if (sheetState.folder) ids = ids.filter(id => (o.map[id] || []).includes(sheetState.folder));
+    if (sheetState.folder) {
+        ids = ids.filter(id => (o.map[id] || []).includes(sheetState.folder));
+    } else {
+        // personas dentro de pasta só aparecem dentro da pasta
+        ids = ids.filter(id => !(o.map[id] || []).length);
+    }
     if (sheetState.activeTags.size) ids = ids.filter(id => [...sheetState.activeTags].every(t => (o.tagMap[id] || []).includes(t)));
     if (sheetState.query) {
         ids = ids.filter(id => {
@@ -435,7 +425,12 @@ function filteredPersonaIds() {
             return hay.includes(sheetState.query);
         });
     }
-    return ids;
+    // ordem alfabética: nome; se nome igual/vazio, usa descrição
+    return ids.sort((a, b) => {
+        const ka = personaSortKey(o, personas, a), kb = personaSortKey(o, personas, b);
+        if (ka !== kb) return ka < kb ? -1 : 1;
+        return a < b ? -1 : 1;
+    });
 }
 
 function renderList() {
@@ -463,7 +458,7 @@ function makePersonaItem(o, personas, id) {
     const txt = el('div', 'sbhm-sheet-txt');
     txt.appendChild(el('span', 'sbhm-sheet-name', personas[id] || id));
     const desc = power_user?.persona_descriptions?.[id]?.title || power_user?.persona_descriptions?.[id]?.description || '';
-    if (desc) txt.appendChild(el('small', '', String(desc).slice(0, 60)));
+    if (desc) txt.appendChild(el('small', 'sbhm-sheet-desc', String(desc)));
     const chips = el('div', 'sbhm-item-chips');
     for (const t of tagsOf(o, id)) {
         const c = el('span', 'sbhm-tag-chip sm', t.name);
@@ -476,7 +471,7 @@ function makePersonaItem(o, personas, id) {
     btn.append(img, txt);
     btn.addEventListener('click', async () => {
         try { await setUserAvatar(id); } catch (e) { console.error('[sbhm] persona', e); }
-        updatePersonaBtn(); updateFab();
+        updatePersonaBtn();
         closePersonaSheet();
     });
 
@@ -503,6 +498,7 @@ function buildItemMenu(o, id) {
         b.addEventListener('click', (e) => { e.stopPropagation(); menu.remove(); fn(); });
         menu.appendChild(b);
     };
+    add('✏️ Editar persona…', () => openPersonaEditor(id));
     const curFolders = foldersOf(o, id);
     if (o.folderOrder.length) {
         menu.appendChild(el('div', 'sbhm-menu-label', 'Pastas'));
@@ -577,13 +573,24 @@ function renderSheetContent() {
     if (!sheetState.folder && o.folderOrder.length) {
         const sec = el('div', 'sbhm-folders');
         for (const fname of o.folderOrder) {
-            const count = Object.keys(o.map).filter(id => (o.map[id] || []).includes(fname) && personas[id]).length;
+            const memberIds = Object.keys(o.map).filter(id => (o.map[id] || []).includes(fname) && personas[id]);
+            const count = memberIds.length;
             const row = el('button', 'sbhm-folder-row');
             row.type = 'button';
             const mid = el('span', 'sbhm-folder-mid');
             mid.appendChild(el('span', 'sbhm-folder-name', fname));
             if (o.folders[fname]?.desc) mid.appendChild(el('small', 'sbhm-folder-desc', o.folders[fname].desc));
-            row.append(el('span', 'sbhm-folder-left', '📁'), mid, el('span', 'sbhm-folder-count', String(count)));
+            // prévia das fotos das personas dentro da pasta (até 4)
+            const prev = el('span', 'sbhm-folder-preview');
+            for (const pid of memberIds.slice(0, 4)) {
+                const pimg = document.createElement('img');
+                pimg.src = personaAvatarUrl(pid);
+                pimg.alt = '';
+                pimg.loading = 'lazy';
+                pimg.addEventListener('error', () => { pimg.remove(); }, { once: true });
+                prev.appendChild(pimg);
+            }
+            row.append(el('span', 'sbhm-folder-left', '📁'), mid, prev, el('span', 'sbhm-folder-count', String(count)));
             row.addEventListener('click', () => { sheetState.folder = fname; renderSheetContent(); });
             sec.appendChild(row);
         }
@@ -628,6 +635,82 @@ function openPersonaSheet() {
 function closePersonaSheet() {
     if (personaSheet) personaSheet.hidden = true;
     document.body.classList.remove('sbhm-sheet-open');
+}
+
+// ---------- persona editor (editar nome/título/descrição/lorebook) ----------
+let editorBackdrop = null;
+async function openPersonaEditor(avatarId) {
+    const personas = power_user?.personas || {};
+    const desc = power_user?.persona_descriptions?.[avatarId] || {};
+    const curName = personas[avatarId] || '';
+
+    // lorebooks disponíveis
+    let worldNames = [];
+    try {
+        const mod = await import('../../../world-info.js');
+        worldNames = mod.world_names || [];
+    } catch { /* fallback: busca via API */ }
+    if (!worldNames.length) {
+        try {
+            const r = await fetch('/api/worlds/getAll', { headers: getRequestHeaders() });
+            if (r.ok) { const d = await r.json(); worldNames = (d.worlds || []).map(w => w.name); }
+        } catch { /* ignore */ }
+    }
+
+    const backdrop = el('div', 'sbhm-sheet-backdrop sbhm-editor-backdrop');
+    const panel = el('div', 'sbhm-sheet sbhm-editor');
+    panel.setAttribute('role', 'dialog');
+    panel.setAttribute('aria-label', 'Editar persona');
+
+    const head = el('div', 'sbhm-sheet-head');
+    head.appendChild(el('div', 'sbhm-sheet-title', 'Editar persona'));
+    const closeB = el('button', 'sbhm-mini-btn ghost', '✕'); closeB.type = 'button';
+    closeB.addEventListener('click', () => backdrop.remove());
+    head.appendChild(closeB);
+    panel.appendChild(head);
+
+    const nameIn = el('input', 'sbhm-editor-input');
+    nameIn.type = 'text'; nameIn.value = curName; nameIn.placeholder = 'Nome da persona';
+    nameIn.setAttribute('aria-label', 'Nome da persona');
+
+    const titleIn = el('input', 'sbhm-editor-input');
+    titleIn.type = 'text'; titleIn.value = desc.title || ''; titleIn.placeholder = 'Título (opcional)';
+    titleIn.setAttribute('aria-label', 'Título');
+
+    const descIn = el('textarea', 'sbhm-editor-textarea');
+    descIn.value = desc.description || ''; descIn.placeholder = 'Descrição da persona';
+    descIn.setAttribute('aria-label', 'Descrição da persona');
+    descIn.rows = 6;
+
+    const loreLabel = el('label', 'sbhm-editor-label', 'Lorebook vinculado');
+    const loreSel = el('select', 'sbhm-editor-input');
+    loreSel.appendChild(new Option('(nenhum)', ''));
+    for (const w of worldNames) loreSel.appendChild(new Option(w, w));
+    loreSel.value = desc.lorebook || '';
+
+    const saveB = el('button', 'sbhm-mini-btn sbhm-editor-save', 'Salvar'); saveB.type = 'button';
+    saveB.addEventListener('click', async () => {
+        const newName = nameIn.value.trim();
+        if (newName && newName !== curName) {
+            power_user.personas[avatarId] = newName;
+        }
+        const d = power_user.persona_descriptions[avatarId] ??= {};
+        d.title = titleIn.value.trim();
+        d.description = descIn.value;
+        d.lorebook = loreSel.value || '';
+        saveSettingsDebounced();
+        eventSource.emit(event_types.PERSONA_UPDATED, avatarId);
+        if (avatarId === user_avatar) updatePersonaBtn();
+        backdrop.remove();
+        renderSheetContent();
+    });
+
+    panel.append(nameIn, titleIn, descIn, loreLabel, loreSel, saveB);
+    backdrop.appendChild(panel);
+    backdrop.addEventListener('click', (e) => { if (e.target === backdrop) backdrop.remove(); });
+    document.body.appendChild(backdrop);
+    editorBackdrop = backdrop;
+    nameIn.focus();
 }
 
 // ---------- home shell ----------
@@ -741,9 +824,7 @@ export function sbhmActivate() {
     eventSource.on(event_types.GROUP_CHAT_DELETED, () => { if (document.body.classList.contains('sbhm-active')) refresh(); });
     eventSource.on(event_types.MESSAGE_SENT, debounceRefresh);
     eventSource.on(event_types.MESSAGE_RECEIVED, debounceRefresh);
-    eventSource.on(event_types.PERSONA_CHANGED, () => { updatePersonaBtn(); updateFab(); });
-
-    ensureFab();
+    eventSource.on(event_types.PERSONA_CHANGED, () => { updatePersonaBtn(); });
 
     // watch #chat for welcome panel appearing/disappearing
     const chatEl = document.getElementById('chat');
