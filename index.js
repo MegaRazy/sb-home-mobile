@@ -15,6 +15,10 @@ const EXT_NAME = 'sb-home-mobile';
 const PAGE_SIZE = 20;
 const PIN_KEY = 'pinnedChats';
 const ORG_KEY = 'personaOrg'; // { folders: {name: {desc, order}}, map: {avatarId: [folder,...]}, tags: [{id,name,color}], tagMap: {avatarId: [tagId,...]}, folderOrder: [name,...] }
+const ORG_FILE = 'sbhm-persona-org.json'; // arquivo externo em user/files (item 5: tira do settings.json)
+const ORG_URL = '/user/files/' + ORG_FILE; // servido estaticamente por /user/files/*
+let orgExternal = null;   // cache do arquivo externo
+let orgExternalLoaded = false;
 
 // ---------- state ----------
 let ctx = null;
@@ -26,6 +30,12 @@ let personaSheet = null;
 let searchInput = null;
 let filterBar = null;
 let observer = null;
+function freshSignal() {
+    if (renderAbort) renderAbort.abort();
+    renderAbort = new AbortController();
+    return renderAbort.signal;
+}
+let renderAbort = null; // AbortController dos listeners da seção atual (item 6: sem vazamento)
 let allChats = [];          // full sorted list from server
 let renderedCount = 0;
 let loading = false;
@@ -34,8 +44,21 @@ let query = '';
 let pinnedSet = new Set();
 
 function settings() {
-    extension_settings[EXT_NAME] ??= { enabled: true, pageSize: PAGE_SIZE };
-    return extension_settings[EXT_NAME];
+    extension_settings[EXT_NAME] ??= {
+        enabled: true,
+        pageSize: PAGE_SIZE,
+        // v4: toggles de performance + persistência externa
+        perfMode: false,        // item 2: modo leve global
+        hud: false,             // item 3: HUD de performance
+        pruneBtn: true,         // item 4: botão prune DOM no chat
+        externalOrg: false,     // item 5: personaOrg em arquivo externo
+    };
+    const s = extension_settings[EXT_NAME];
+    if (s.perfMode === undefined) s.perfMode = false;
+    if (s.hud === undefined) s.hud = false;
+    if (s.pruneBtn === undefined) s.pruneBtn = true;
+    if (s.externalOrg === undefined) s.externalOrg = false;
+    return s;
 }
 
 // ---------- pinned ----------
@@ -139,7 +162,7 @@ function chatSub(chat) {
     return chat.avatar ? chat.avatar.replace(/\.png$/i, '') : '';
 }
 
-function makeChatEl(chat) {
+function makeChatEl(chat, sig) {
     const el = document.createElement('article');
     el.className = 'sbhm-chat' + (isPinned(chat) ? ' sbhm-pinned' : '') + (chat.group ? ' sbhm-group' : '');
     el.dataset.file = chat.file_name;
@@ -179,10 +202,10 @@ function makeChatEl(chat) {
     pin.type = 'button';
     pin.title = isPinned(chat) ? 'Desafixar' : 'Fixar';
     pin.textContent = isPinned(chat) ? '📌' : '📍';
-    pin.addEventListener('click', (e) => togglePin(chat, e));
+    pin.addEventListener('click', (e) => togglePin(chat, e), { signal: sig });
 
     el.append(img, body, pin);
-    el.addEventListener('click', () => openChat(chat));
+    el.addEventListener('click', () => openChat(chat), { signal: sig });
     return el;
 }
 
@@ -221,6 +244,7 @@ function sortAndRender(reset = false) {
 }
 
 function renderMore(filteredList) {
+    const sig = freshSignal();
     const size = settings().pageSize || PAGE_SIZE;
     const slice = filteredList.slice(renderedCount, renderedCount + size);
     const frag = document.createDocumentFragment();
@@ -268,6 +292,7 @@ async function refresh() {
 // ---------- persona org (folders + tags, migrated from PersonaTools) ----------
 function org() {
     const s = settings();
+    if (s.externalOrg && orgExternal) return orgExternal;
     if (!s[ORG_KEY]) {
         // one-time migration from PersonaTools extension settings if present
         const pt = extension_settings['PersonaTools'] || {};
@@ -279,19 +304,56 @@ function org() {
         }
         for (const f of folderOrder) folders[f] = { desc: pt.folderDescriptions?.[f] || '' };
         s[ORG_KEY] = {
-            folders,
-            folderOrder,
-            map: { ...(pt.personaGroups || {}) },          // avatarId -> [folderName,...]
+            folders, folderOrder,
+            map: { ...(pt.personaGroups || {}) },
             tags: (pt.persona_tags || []).map(t => ({ id: t.id, name: t.name, color: t.color || '#888888' })),
-            tagMap: { ...(pt.persona_tag_map || {}) },      // avatarId -> [tagId,...]
+            tagMap: { ...(pt.persona_tag_map || {}) },
         };
-        saveSettingsDebounced();
     }
     const o = s[ORG_KEY];
     o.folders ??= {}; o.folderOrder ??= []; o.map ??= {}; o.tags ??= []; o.tagMap ??= {};
     return o;
 }
-function saveOrg() { saveSettingsDebounced(); }
+async function saveOrg(o = org()) {
+    const s = settings();
+    if (s.externalOrg) {
+        orgExternal = o;
+        try {
+            const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(o))));
+            const r = await fetch('/api/files/upload', {
+                method: 'POST', headers: getRequestHeaders(),
+                body: JSON.stringify({ name: ORG_FILE, data: b64 }),
+            });
+            if (!r.ok) throw new Error('upload ' + r.status);
+        } catch (e) {
+            console.warn('[sbhm] save org file falhou, fallback p/ settings', e);
+            s[ORG_KEY] = o; saveSettingsDebounced();
+        }
+    } else {
+        s[ORG_KEY] = o;
+        saveSettingsDebounced();
+    }
+}
+async function loadOrgExternal() {
+    if (!settings().externalOrg) return null;
+    if (orgExternalLoaded) return orgExternal;
+    orgExternalLoaded = true;
+    try {
+        const r = await fetch(ORG_URL, { cache: 'no-cache' });
+        if (r.ok) { orgExternal = await r.json(); return orgExternal; }
+    } catch (e) { console.warn('[sbhm] load org file falhou', e); }
+    return null;
+}
+// Migração: se externalOrg ligado e arquivo externo ainda não existe, copia do settings e salva no arquivo
+async function ensureOrgExternal() {
+    const s = settings();
+    if (!s.externalOrg) return;
+    const ext = await loadOrgExternal();
+    if (!ext && s[ORG_KEY] && (Object.keys(s[ORG_KEY].map || {}).length || (s[ORG_KEY].folderOrder || []).length)) {
+        await saveOrg(s[ORG_KEY]);
+        console.log('[sbhm] personaOrg migrado para arquivo externo');
+    }
+}
 
 function personaAvatarUrl(id) {
     // /User Avatars/<id> is the same URL the native SB persona picker uses (sillybunny-tabs.js)
@@ -438,15 +500,16 @@ function renderList() {
     const o = org();
     const personas = power_user?.personas || {};
     const ids = filteredPersonaIds();
+    const sig = freshSignal();
     listBox.replaceChildren();
     if (!ids.length) {
         listBox.appendChild(el('div', 'sbhm-sheet-empty', (sheetState.query || sheetState.folder || sheetState.activeTags.size) ? 'Nada encontrado.' : 'Nenhuma persona criada.'));
         return;
     }
-    for (const id of ids) listBox.appendChild(makePersonaItem(o, personas, id));
+    for (const id of ids) listBox.appendChild(makePersonaItem(o, personas, id, sig));
 }
 
-function makePersonaItem(o, personas, id) {
+function makePersonaItem(o, personas, id, sig) {
     const item = el('div', 'sbhm-sheet-item' + (id === user_avatar ? ' sbhm-active' : ''));
     const btn = el('button', 'sbhm-sheet-main');
     btn.type = 'button';
@@ -473,7 +536,7 @@ function makePersonaItem(o, personas, id) {
         try { await setUserAvatar(id); } catch (e) { console.error('[sbhm] persona', e); }
         updatePersonaBtn();
         closePersonaSheet();
-    });
+    }, { signal: sig });
 
     const more = el('button', 'sbhm-more', '⋯');
     more.type = 'button';
@@ -484,7 +547,7 @@ function makePersonaItem(o, personas, id) {
         const existing = item.querySelector('.sbhm-item-menu');
         if (existing) { existing.remove(); return; }
         item.appendChild(buildItemMenu(o, id));
-    });
+    }, { signal: sig });
 
     item.append(btn, more);
     return item;
@@ -524,6 +587,7 @@ function renderSheetContent() {
     if (!sheetPanel) return;
     const o = org();
     const personas = power_user?.personas || {};
+    const sigSheet = freshSignal();
     sheetPanel.replaceChildren();
 
     const head = el('div', 'sbhm-sheet-head');
@@ -713,6 +777,80 @@ async function openPersonaEditor(avatarId) {
     nameIn.focus();
 }
 
+// ---------- v4: modo leve global (item 2) ----------
+let perfStyleEl = null;
+function applyPerfMode() {
+    const on = settings().perfMode;
+    document.documentElement.classList.toggle('sbhm-perf-mode', on);
+    if (on && !perfStyleEl) {
+        perfStyleEl = document.createElement('style');
+        perfStyleEl.id = 'sbhm-perf-style';
+        perfStyleEl.textContent = `
+            .sbhm-perf-mode *, .sbhm-perf-mode *::before, .sbhm-perf-mode *::after {
+                backdrop-filter: none !important;
+                -webkit-backdrop-filter: none !important;
+                animation-duration: 0.01ms !important;
+                animation-iteration-count: 1 !important;
+                transition-duration: 0.01ms !important;
+                scroll-behavior: auto !important;
+            }
+            .sbhm-perf-mode * { box-shadow: none !important; text-shadow: none !important; }
+            .sbhm-perf-mode .mes .mes_text img, .sbhm-perf-mode .mes_avatar img { filter: none !important; }
+        `;
+        document.head.appendChild(perfStyleEl);
+    }
+}
+
+// ---------- v4: HUD de performance (item 3) ----------
+let hudEl = null, hudTimer = null, hudFpsFrames = 0, hudFpsLast = 0, hudFps = 0;
+function hudRaf(t) {
+    hudFpsFrames++;
+    if (!hudFpsLast) hudFpsLast = t;
+    if (t - hudFpsLast >= 1000) {
+        hudFps = Math.round(hudFpsFrames * 1000 / (t - hudFpsLast));
+        hudFpsFrames = 0; hudFpsLast = t;
+        updateHud();
+    }
+    if (hudEl && hudEl.isConnected) requestAnimationFrame(hudRaf);
+}
+function updateHud() {
+    if (!hudEl) return;
+    const mem = performance.memory ? Math.round(performance.memory.usedJSHeapSize / 1048576) : null;
+    const domNodes = document.getElementById('chat') ? document.getElementById('chat').querySelectorAll('*').length : 0;
+    const msgs = document.querySelectorAll('#chat .mes').length;
+    hudEl.innerHTML = `<b>SBHM</b> FPS:${hudFps} ` + (mem ? `heap:${mem}MB ` : '') + `DOM:${domNodes} msgs:${msgs}`;
+}
+function startHud() {
+    stopHud();
+    if (!settings().hud) return;
+    hudEl = document.createElement('div');
+    hudEl.id = 'sbhm-hud';
+    hudEl.addEventListener('click', () => { hudEl.classList.toggle('sbhm-hud-min'); });
+    document.body.appendChild(hudEl);
+    requestAnimationFrame(hudRaf);
+}
+function stopHud() {
+    if (hudEl) { hudEl.remove(); hudEl = null; }
+}
+
+// ---------- v4: botão prune DOM no chat (item 4) ----------
+async function pruneChatDom() {
+    try {
+        const mod = await import('../../../scripts/chat-render-lifecycle/render-window.js');
+        // tenta chamar o prune interno se existir
+        if (typeof mod.pruneChatDom === 'function') { mod.pruneChatDom(); return; }
+    } catch { /* fallback abaixo */ }
+    // fallback: remover mensagens antigas do DOM manualmente (mantém últimas 15)
+    const chat = document.getElementById('chat');
+    if (!chat) return;
+    const mes = [...chat.querySelectorAll('.mes')];
+    const keep = settings().perfMode ? 15 : 30;
+    for (const m of mes.slice(0, Math.max(0, mes.length - keep))) {
+        if (!m.classList.contains('system')) m.remove();
+    }
+    console.log('[sbhm] prune DOM: removeu', Math.max(0, mes.length - keep), 'msgs antigas');
+}
+
 // ---------- home shell ----------
 function buildHome() {
     root = document.createElement('section');
@@ -806,12 +944,89 @@ function applyVisibility() {
 
 function isVisible(el) {
     if (!el) return false;
-    const cs = getComputedStyle(el);
-    const r = el.getBoundingClientRect();
-    return cs.display !== 'none' && cs.visibility !== 'hidden' && r.width > 0 && r.height > 0;
+    // offsetParent é mais barato que getBoundingClientRect (sem reflow forçado)
+    return el.offsetParent !== null || el === document.body;
 }
 
 // ---------- lifecycle ----------
+// ---------- v4 item 1: painel de configuração nas extensões ----------
+function renderExtensionSettingsPanel() {
+    const host = document.getElementById('extensions_settings2') ?? document.getElementById('extensions_settings');
+    if (!host) return;
+    if (host.querySelector('#sbhm-settings-drawer')) return;
+    const s = settings();
+
+    const drawer = document.createElement('div');
+    drawer.id = 'sbhm-settings-drawer';
+    drawer.classList.add('inline-drawer');
+    drawer.dataset.extensionName = 'SB Home Mobile';
+
+    const toggle = document.createElement('div');
+    toggle.classList.add('inline-drawer-toggle', 'inline-drawer-header');
+    const b = document.createElement('b'); b.textContent = 'SB Home Mobile (v4)';
+    const icon = document.createElement('div');
+    icon.classList.add('inline-drawer-icon', 'fa-solid', 'fa-circle-chevron-down', 'down');
+    toggle.append(b, icon);
+    toggle.addEventListener('click', () => {
+        drawer.classList.toggle('open');
+        icon.classList.toggle('down');
+    });
+
+    const content = document.createElement('div');
+    content.classList.add('inline-drawer-content');
+
+    const mkToggle = (label, key, desc, onChange) => {
+        const lab = document.createElement('label');
+        lab.classList.add('checkbox_label');
+        const row = document.createElement('span');
+        row.style.display = 'flex'; row.style.alignItems = 'center'; row.style.gap = '8px';
+        const inp = document.createElement('input');
+        inp.type = 'checkbox'; inp.checked = !!s[key];
+        inp.addEventListener('change', () => {
+            s[key] = inp.checked;
+            saveSettingsDebounced();
+            if (onChange) onChange(inp.checked);
+        });
+        const txt = document.createElement('span'); txt.textContent = label;
+        row.append(inp, txt);
+        lab.appendChild(row);
+        if (desc) { const d = document.createElement('small'); d.textContent = desc; d.style.opacity = '.6'; lab.appendChild(d); }
+        content.appendChild(lab);
+    };
+
+    mkToggle('Modo leve global', 'perfMode', 'Desliga blur/sombras/animações em todo o app (mais rápido no celular)', (on) => applyPerfMode());
+    mkToggle('HUD de performance', 'hud', 'Mostra FPS, heap JS e nº de nós DOM (toque para minimizar)', (on) => on ? startHud() : stopHud());
+    mkToggle('Botão "Prune DOM" no chat', 'pruneBtn', 'Remove mensagens antigas do DOM do chat aberto', null);
+    mkToggle('Pastas/tags de personas em arquivo externo', 'externalOrg', 'Salva personaOrg em user/files/sbhm-persona-org.json (tira do settings.json). Ao ligar, migra os dados atuais agora', (on) => {
+        orgExternalLoaded = false; orgExternal = null;
+        if (on) ensureOrgExternal();
+    });
+
+    const pruneNow = document.createElement('div');
+    pruneNow.classList.add('menu_button'); pruneNow.style.marginTop = '8px';
+    pruneNow.textContent = '🧹 Prune DOM do chat atual agora';
+    pruneNow.addEventListener('click', () => pruneChatDom());
+    content.appendChild(pruneNow);
+
+    drawer.append(toggle, content);
+    host.appendChild(drawer);
+}
+
+// injeta botão prune no topo do chat quando abre um chat e pruneBtn ligado
+function ensurePruneBtn() {
+    if (!settings().pruneBtn) return;
+    const host = document.getElementById('top-bar') || document.getElementById('send_form')?.parentElement;
+    if (!host || document.getElementById('sbhm-prune-btn')) return;
+    const btn = document.createElement('button');
+    btn.id = 'sbhm-prune-btn';
+    btn.type = 'button';
+    btn.className = 'menu_button sbhm-prune-btn';
+    btn.textContent = '🧹';
+    btn.title = 'Prune DOM (remover msgs antigas)';
+    btn.addEventListener('click', (e) => { e.preventDefault(); e.stopPropagation(); pruneChatDom(); });
+    host.appendChild(btn);
+}
+
 export function sbhmActivate() {
     ctx = getContext();
     console.log('[sbhm] activated');
@@ -825,6 +1040,12 @@ export function sbhmActivate() {
     eventSource.on(event_types.MESSAGE_SENT, debounceRefresh);
     eventSource.on(event_types.MESSAGE_RECEIVED, debounceRefresh);
     eventSource.on(event_types.PERSONA_CHANGED, () => { updatePersonaBtn(); });
+    eventSource.on(event_types.CHAT_CHANGED, () => { ensurePruneBtn(); });
+    eventSource.on(event_types.CHARACTER_MESSAGE_RENDERED, () => { ensurePruneBtn(); });
+    ensureOrgExternal();
+    applyPerfMode();
+    startHud();
+    renderExtensionSettingsPanel();
 
     // watch #chat for welcome panel appearing/disappearing
     const chatEl = document.getElementById('chat');

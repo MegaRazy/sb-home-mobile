@@ -639,3 +639,44 @@ body.sbhm-sheet-open {
     .sbhm-avatar { width: 52px; height: 52px; }
     .sbhm-sheet-item { padding: 8px 6px 8px 12px; }
 }
+
+/* ---------- v4: HUD de performance ---------- */
+#sbhm-hud {
+    position: fixed;
+    top: 8px;
+    left: 8px;
+    z-index: 99998;
+    background: rgba(0,0,0,.72);
+    color: #7fff9e;
+    font: 11px/1.4 monospace;
+    padding: 4px 8px;
+    border-radius: 8px;
+    pointer-events: auto;
+    cursor: pointer;
+    user-select: none;
+    white-space: nowrap;
+    max-width: 90vw;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+#sbhm-hud.sbhm-hud-min { opacity: .35; }
+#sbhm-hud.sbhm-hud-min b, #sbhm-hud.sbhm-hud-min { font-size: 0; }
+#sbhm-hud.sbhm-hud-min::after { content: '📊'; font-size: 12px; }
+
+/* ---------- v4: botão prune no chat ---------- */
+#sbhm-prune-btn {
+    min-width: 34px !important;
+    width: 34px !important;
+    padding: 0 !important;
+    font-size: 15px !important;
+    flex: none;
+}
+
+/* ---------- v4: painel de configs na gaveta de extensões ---------- */
+#sbhm-settings-drawer .inline-drawer-content { display: flex; flex-direction: column; gap: 10px; padding: 10px 4px; }
+#sbhm-settings-drawer .checkbox_label { cursor: pointer; }
+#sbhm-settings-drawer .menu_button { width: 100%; }
+
+@media (min-width: 768px) {
+    #sbhm-hud { top: 12px; left: 12px; font-size: 12px; }
+}

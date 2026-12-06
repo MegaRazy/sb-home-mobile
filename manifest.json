@@ -1,8 +1,8 @@
 {
   "display_name": "SB Home Mobile",
   "author": "MegaRazy",
-  "version": "3.0.0",
-  "description": "Home mobile-first para SillyBunny: lista de chats infinita, seletor de persona com pastas/tags/editor (mobile-first, bottom sheet). Sem FAB.",
+  "version": "4.0.0",
+  "description": "Home mobile-first + v4: painel de configs nas extensões (modo leve, HUD de performance, prune DOM, persistência externa de pastas/tags).",
   "requires": [],
   "optional": [],
   "js": "index.js",
